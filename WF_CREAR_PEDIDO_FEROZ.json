@@ -1,0 +1,56 @@
+{
+  "name": "WF_CREAR_PEDIDO_FEROZ",
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "4ff69de3-7354-4d50-93b3-9710df119031",
+      "name": "When Executed by Another Workflow"
+    },
+    {
+      "parameters": {
+        "jsCode": "// === WF_CREAR_PEDIDO_FEROZ · Code node v2 (24-may) ===\n// Recibe pedidoData del bot Feroz (desde Parsear Respuesta v16),\n// lo MAPEA al formato del cotizador web y hace POST al doPost del Apps Script v3 de Jose.\n// Reutiliza TODO el pipeline existente: hoja Pedidos -> (aprobar manual) -> Contabilidad + Bodega + Clientes + CallMeBot.\n// Ademas devuelve 2 items para alerta Telegram a Vale + Jose.\n\n// === PLACEHOLDERS A RELLENAR ANTES DE DEPLOY ===\nconst ENDPOINT  = 'https://script.google.com/macros/s/AKfycbz4GdQpnmXCrS7WDocTPBIEM52MiqZOFF5ljQj222TdbvFRY3yJ0VkABiOD9mqC7OTRLQ/exec';\nconst CHAT_VALE = 'TELEGRAM_CHAT_ID_VALE';  // <-- reemplazar con chat_id Vale (bot Telegram Feroz)\nconst CHAT_JOSE = 'TELEGRAM_CHAT_ID_JOSE';  // <-- reemplazar con chat_id Jose\n\n// Mapa de productos Feroz: key del bot -> datos para el cotizador (sku, nombre, color, costo)\nconst CAT = {\n  op_negro:   { sku: '701', nombre: 'Bota Operario',  color: 'Negro',  costo: 48000 },\n  op_blanco:  { sku: '701', nombre: 'Bota Operario',  color: 'Blanco', costo: 48000 },\n  ing_cafe:   { sku: '707', nombre: 'Bota Ingeniero', color: 'Café',   costo: 78000 },\n  sol_cafe:   { sku: '709', nombre: 'Bota Soldador',  color: 'Café',   costo: 78000 },\n  croc_negro: { sku: '703', nombre: 'FérozCrock',     color: 'Negro',  costo: 21000 }\n};\n\n// Mapa tipo del bot -> tipo_comprador exacto del cotizador\nconst TIPO_MAP = {\n  persona_natural: 'Persona natural',\n  empresa_pequena: 'Empresa pequeña',\n  empresa_mediana: 'Empresa mediana',\n  mayorista:       'Mayorista',\n  distribuidor:    'Distribuidor'\n};\n\nconst input = $input.first().json;\nconst d = input.pedidoData || input;\nconst phone = input.phone || d.celular || '';\n\nif (!d || !Array.isArray(d.productos) || d.productos.length === 0) {\n  throw new Error('pedidoData invalido: ' + JSON.stringify(d).substring(0, 200));\n}\n\nconst now = new Date();\nconst pad = n => String(n).padStart(2, '0');\nconst folio = `FRZ-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}-${Math.random().toString(36).substr(2, 3).toUpperCase()}`;\n\n// Construir productos en el formato que espera el cotizador/doPost\nconst productos = d.productos.map(p => {\n  const meta = CAT[p.key] || {};\n  const sku = p.sku || meta.sku || '';\n  const nombre = meta.nombre || String(p.nombre || '').replace(/\\s+(Negro|Blanco|Café|Cafe)$/i, '').trim();\n  const color = meta.color || (/negro/i.test(p.nombre) ? 'Negro' : (/blanco/i.test(p.nombre) ? 'Blanco' : 'Café'));\n  const precio_par = parseInt(p.precio) || 0;\n  const costo_par = meta.costo || 0;\n  const pares = parseInt(p.pares) || 0;\n  const subtotal = parseInt(p.subtotal) || (precio_par * pares);\n  const margen_pct = precio_par ? +(((precio_par - costo_par) / precio_par) * 100).toFixed(2) : 0;\n  return { sku, nombre, color, pares, tallas: p.tallas || {}, precio_par, costo_par, margen_pct, subtotal, rango_desc: '' };\n});\n\nconst totalP = parseInt(d.total_pares) || productos.reduce((a, p) => a + p.pares, 0);\nconst subtotal = parseInt(d.subtotal_sin_iva) || productos.reduce((a, p) => a + p.subtotal, 0);\n\nconst payload = {\n  folio,\n  fecha: `${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()}`,\n  hora: `${pad(now.getHours())}:${pad(now.getMinutes())}`,\n  tipo_comprador: TIPO_MAP[d.tipo] || d.tipo || '',\n  lista_num: (d.lista_num != null) ? d.lista_num : 0,\n  lista_nombre: d.lista_nombre || '',\n  nit: d.nit || '',\n  empresa: d.empresa || '',\n  cargo: d.cargo || '',\n  nombre: d.nombre || '',\n  celular: d.celular || phone,\n  email: d.correo || '',\n  direccion: d.direccion || '',\n  barrio: d.barrio || '',\n  ciudad: d.ciudad || '',\n  departamento: d.departamento || '',\n  empleados: d.empleados || '',\n  sector_ind: d.sector_ind || '',\n  marca_compra: d.marca_compra || '',\n  compras_anio: d.compras_anio || '',\n  num_local: d.num_local || '',\n  facturacion: d.facturacion_anual || '',\n  marca1: d.marca1 || '',\n  marca2: d.marca2 || '',\n  marca3: d.marca3 || '',\n  productos,\n  total_pares: totalP,\n  subtotal_sin_iva: subtotal,\n  iva_19: Math.round(subtotal * 0.19),\n  origen: 'bot_whatsapp',\n  ua: 'FEROZ_WF1_Conversacion_v01'\n};\n\n// POST al Apps Script de Jose (mismo endpoint y formato que el cotizador web)\nlet ok = false, apsErr = null, apsResp = null;\ntry {\n  apsResp = await (/** @type {any} */ (this)).helpers.httpRequest({\n    method: 'POST',\n    url: ENDPOINT,\n    body: JSON.stringify(payload),\n    headers: { 'Content-Type': 'text/plain' },\n    returnFullResponse: false,\n    json: false\n  });\n  const parsed = (typeof apsResp === 'string') ? JSON.parse(apsResp) : apsResp;\n  ok = parsed && parsed.ok === true;\n  console.log('[CREAR_PEDIDO_FEROZ] folio=' + folio + ' ok=' + ok);\n} catch (err) {\n  apsErr = err.message;\n  console.log('[CREAR_PEDIDO_FEROZ] Apps Script error:', err.message);\n}\n\n// Mensaje Telegram\nconst fmtMoney = n => '$' + Math.round(n).toLocaleString('es-CO');\nconst prodTxt = productos.map(p => {\n  const t = Object.entries(p.tallas).map(([k, v]) => `T${k}(${v})`).join(' ');\n  return `• ${p.nombre} ${p.color}: ${p.pares} pares × ${fmtMoney(p.precio_par)} = ${fmtMoney(p.subtotal)}\\n  ${t}`;\n}).join('\\n');\n\nlet mensaje;\nif (ok) {\n  mensaje = `🛒 PEDIDO FEROZ (BOT) — ${folio}\n━━━━━━━━━━━━━━━━━━━━\n\n👤 ${payload.nombre || '(sin nombre)'}${payload.empresa ? ' | ' + payload.empresa : ''}\n${payload.nit ? 'NIT/CC ' + payload.nit + ' · ' : ''}${payload.tipo_comprador}\n📱 +${payload.celular}${payload.email ? '\\n✉️ ' + payload.email : ''}\n📍 ${payload.direccion || '-'}, ${payload.ciudad || '-'}\n${payload.sector_ind ? '🏭 ' + payload.sector_ind : ''}\n\n👟 PRODUCTOS:\n${prodTxt}\n\n💰 Subtotal: ${fmtMoney(payload.subtotal_sin_iva)}\n💰 IVA (19%): ${fmtMoney(payload.iva_19)}\n📊 ${totalP} pares · ${payload.lista_nombre}\n\n⚠️ Pedido en hoja Pedidos (Pendiente). Aprobar en el Sheet para disparar Contabilidad + Bodega + CallMeBot.`;\n} else {\n  mensaje = `⚠️ FALLO PEDIDO FEROZ (BOT) — ${folio}\n━━━━━━━━━━━━━━━━━━━━\nCliente: ${payload.nombre || '-'} (+${payload.celular})\nTotal: ${fmtMoney(payload.subtotal_sin_iva)}\n❌ ${apsErr || JSON.stringify(apsResp).substring(0, 200)}\nCrear pedido manualmente en Sheets.`;\n}\n\nreturn [\n  { json: { chatId: CHAT_VALE, text: mensaje, folio, ok } },\n  { json: { chatId: CHAT_JOSE, text: mensaje, folio, ok } }\n];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        208,
+        0
+      ],
+      "id": "c95c716b-af01-4e9b-a5dd-fdf583472f05",
+      "name": "Code in JavaScript"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "f638e05a-ad8c-4652-9563-7079b0b39403",
+  "meta": {
+    "instanceId": "746699715625032937dd877e542417a24a53e73139c918dbc5f968157b1817f2"
+  },
+  "id": "FiScY33yWsNdmt7J",
+  "tags": []
+}
